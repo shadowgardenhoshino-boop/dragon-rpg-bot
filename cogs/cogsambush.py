@@ -1,0 +1,204 @@
+import random
+import time
+import discord
+from discord.ext import commands
+from data import (
+    MONSTERS,
+    load_players,
+    save_players,
+    load_custom_monsters,
+    get_total_stats,
+    get_reflex_dodge,
+    get_luck_bonuses,
+)
+from ui_frame import make_frame
+from cogs.zone_spawns import get_zone_for_channel
+
+WALK_TRIGGERS = {
+    "เดิน",
+    "เดินต่อ",
+    "เดินในป่า",
+    "สำรวจ",
+    "สำรวจป่า",
+    "ลุย",
+    "walk",
+    "explore",
+}
+
+AMBUSH_COOLDOWN_SECONDS = 10.0
+
+
+class AmbushCog(commands.Cog):
+    def __init__(self, bot: commands.Bot):
+        self.bot = bot
+        self._last_walk_time: dict[str, float] = {}
+
+    def _resolve_player(self, message: discord.Message, players: dict) -> tuple[str | None, dict | None, str]:
+        """คืนค่า (uid, player_dict, ชื่อที่แสดงในเหตุการณ์)"""
+        # 1. กรณีผู้เล่นพิมพ์เองปกติ
+        if not message.author.bot:
+            uid = str(message.author.id)
+            if uid in players:
+                p = players[uid]
+                display_label = p.get("rp_name") or p.get("name") or message.author.display_name
+                return uid, p, display_label
+            return None, None, message.author.display_name
+
+        # 2. กรณีส่งผ่าน Webhook (เช่น Tupperbox)
+        if message.webhook_id is None:
+            return None, None, message.author.display_name
+
+        tupper_name = (message.author.display_name or "").strip().lower()
+        if not tupper_name:
+            return None, None, "ตัวละครโรลเพลย์"
+
+        # จับคู่จาก rp_name หรือ name ที่บันทึกไว้ในระบบ
+        for uid, p in players.items():
+            rp_name = str(p.get("rp_name") or "").strip().lower()
+            base_name = str(p.get("name") or "").strip().lower()
+            if tupper_name == rp_name or (rp_name and rp_name in tupper_name) or tupper_name == base_name:
+                return uid, p, p.get("rp_name") or message.author.display_name
+
+        # สำรอง: ลองเทียบกับสมาชิกในกิลด์เดียวกัน
+        if message.guild:
+            for member in message.guild.members:
+                uid = str(member.id)
+                if uid not in players:
+                    continue
+                if tupper_name in {
+                    member.display_name.strip().lower(),
+                    member.name.strip().lower(),
+                }:
+                    p = players[uid]
+                    return uid, p, message.author.display_name
+
+        return None, None, message.author.display_name
+
+    def _pick_monster_for_player(self, player_lvl: int) -> dict:
+        custom = [
+            m for m in load_custom_monsters()
+            if not bool(m.get("is_boss")) and str(m.get("kind", "")).lower() != "boss"
+        ]
+        pool = list(MONSTERS) + custom
+        if not pool:
+            return {
+                "name": "Forest Slime",
+                "level": 1,
+                "hp": 70,
+                "atk": 10,
+                "def": 3,
+                "spd": 7,
+                "ref": 5,
+                "xp": 40,
+                "gold": 45,
+                "drop": "HP Potion",
+            }
+
+        nearby = [
+            m for m in pool
+            if abs(int(m.get("min_lvl", m.get("level", 1))) - player_lvl) <= 3
+        ]
+        chosen = random.choice(nearby if nearby else pool)
+        return dict(chosen)
+
+    @commands.Cog.listener()
+    async def on_message(self, message: discord.Message):
+        if not message.guild:
+            return
+
+        # อนุญาตเฉพาะคนพิมพ์เอง หรือข้อความที่เป็น Webhook (เช่น Tupperbox)
+        if message.author.bot and message.webhook_id is None:
+            return
+
+        content = message.content.strip().lower()
+        if content not in WALK_TRIGGERS:
+            return
+
+        players = load_players()
+        uid, p, actor_name = self._resolve_player(message, players)
+        if not uid or not p:
+            return
+
+        now = time.monotonic()
+        last_t = self._last_walk_time.get(uid, 0.0)
+        if now - last_t < AMBUSH_COOLDOWN_SECONDS:
+            return
+        self._last_walk_time[uid] = now
+
+        p_lvl = int(p.get("level", 1))
+        total_atk, total_def = get_total_stats(p)
+        p_spd = int(p.get("spd", 10))
+        p_ref = int(p.get("ref", 8))
+        dodge_chance = get_reflex_dodge(p)
+        crit_chance, drop_bonus = get_luck_bonuses(p)
+
+        zone_info = get_zone_for_channel(message.channel.id)
+        zone_label = zone_info["zone_name"] if zone_info and zone_info.get("zone_name") else "ป่าแคนเดอร์เลีย"
+        mob = self._pick_monster_for_player(p_lvl, message.channel.id)
+
+        ambush_chance = max(15.0, 45.0 - (p_ref * 0.25) - (int(p.get("luk", 5)) * 0.15))
+        if random.random() * 100 > ambush_chance:
+            found_gold = random.randint(5, 15 + p_lvl * 3)
+            p["gold"] = int(p.get("gold", 0)) + found_gold
+            save_players(players)
+            return
+
+        mob = self._pick_monster_for_player(p_lvl)
+        mob_name = mob.get("name", "Wild Monster")
+        mob_lvl = int(mob.get("min_lvl", mob.get("level", 1)))
+        mob_hp = int(mob.get("hp", 80))
+        mob_atk = int(mob.get("atk", 12))
+        mob_def = int(mob.get("def", mob.get("defense", 3)))
+        mob_spd = int(mob.get("spd", 10))
+        mob_img = mob.get("image_url") if str(mob.get("image_url", "")).startswith(("http://", "https://")) else None
+
+        if random.random() * 100 < dodge_chance:
+            embed = make_frame(
+                title="💨 ไหวตัวทัน! หลบการลอบโจมตีได้!",
+                description=(
+                    f"ขณะ **{actor_name}** กำลังเดินสำรวจป่า "
+                    f"**{mob_name}** (`Lv.{mob_lvl}`) พุ่งเข้าลอบโจมตีจากเงามืด!\n"
+                    f"แต่ด้วยความไวตอบสนอง (`REF {p_ref}`) คุณพลิกตัวหลบได้อย่างฉิวเฉียดและตั้งท่าพร้อมสู้!"
+                ),
+                footer=f"โอกาสหลบ REF: {dodge_chance}% • ใช้ /hunt เพื่อเข้าปะทะได้เลย",
+                color=discord.Color.teal(),
+                image_url=mob_img,
+            )
+            return await message.reply(embed=embed, mention_author=False)
+
+        raw_dmg = max(1, mob_atk - int(total_def * 0.5))
+        ambush_dmg = int(round(raw_dmg * 1.25))
+        p["hp"] = max(1, int(p.get("hp", p["max_hp"])) - ambush_dmg)
+
+        counter_line = ""
+        if p_spd > mob_spd:
+            is_crit = (random.random() * 100) < crit_chance
+            p_dmg = max(1, total_atk - int(mob_def * 0.4))
+            if is_crit:
+                p_dmg = int(round(p_dmg * 1.5))
+            mob_hp = max(0, mob_hp - p_dmg)
+            crit_tag = " 💥 **CRIT!**" if is_crit else ""
+            counter_line = f"\n⚡ **SPD สูงกว่า (`{p_spd}` vs `{mob_spd}`):** คุณสวนกลับทันทีสร้างความเสียหาย `{p_dmg}` หน่วย{crit_tag} *(HP มอนสเตอร์เหลือ `{mob_hp}`)*"
+
+        save_players(players)
+
+        desc = (
+            f"ขณะที่ **{actor_name}** กำลังเดินอยู่ในป่า "
+            f"**{mob_name}** (`Lv.{mob_lvl}`) กระโจนเข้าลอบโจมตี!\n\n"
+            f"• 🗡️ **โดนลอบโจมตี:** เสียพลังชีวิต `-{ambush_dmg}` HP *(HP คงเหลือ `{p['hp']:,}/{p['max_hp']:,}`)*"
+            f"{counter_line}\n\n"
+            f"พิมพ์ `/hunt` เพื่อรับมือต่อ หรือฟื้นฟูก่อนได้เลย!"
+        )
+
+        embed = make_frame(
+            title="⚠️ ระวัง! มอนสเตอร์ลอบโจมตี!",
+            description=desc,
+            footer=f"โอกาสหลบ REF: {dodge_chance}% • คริ LUK: {crit_chance}% (+ดรอป {drop_bonus}%)",
+            color=discord.Color.red(),
+            image_url=mob_img,
+        )
+        await message.reply(embed=embed, mention_author=False)
+
+
+async def setup(bot: commands.Bot):
+    await bot.add_cog(AmbushCog(bot))
