@@ -1,0 +1,605 @@
+import asyncio
+import logging
+import uuid
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Optional
+from urllib.parse import urlsplit
+
+import discord
+from discord import app_commands
+from discord.ext import commands
+
+import data
+
+log = logging.getLogger(__name__)
+WEAPON_IMAGE_DIR = Path("weapon_images")
+MAX_IMAGE_BYTES = 8 * 1024 * 1024
+IMAGE_EXTENSIONS = {
+    "image/png": ".png",
+    "image/jpeg": ".jpg",
+    "image/webp": ".webp",
+    "image/gif": ".gif",
+}
+
+
+def _valid_image_url(value: Optional[str]) -> Optional[str]:
+    if not value:
+        return None
+    value = value.strip()
+    if not value or any(ch.isspace() for ch in value):
+        return None
+    try:
+        parsed = urlsplit(value)
+        if parsed.scheme.lower() not in ("http", "https") or not parsed.hostname:
+            return None
+        _ = parsed.port
+    except ValueError:
+        return None
+    return value
+
+
+async def _save_attachment(attachment: discord.Attachment) -> str:
+    content_type = (attachment.content_type or "").split(";")[0].lower()
+    extension = IMAGE_EXTENSIONS.get(content_type)
+    if extension is None:
+        raise ValueError("รูปอาวุธต้องเป็น PNG, JPG, WEBP หรือ GIF")
+    if attachment.size > MAX_IMAGE_BYTES:
+        raise ValueError("รูปอาวุธต้องมีขนาดไม่เกิน 8 MB")
+
+    WEAPON_IMAGE_DIR.mkdir(parents=True, exist_ok=True)
+    path = WEAPON_IMAGE_DIR / f"{uuid.uuid4().hex}{extension}"
+    try:
+        await attachment.save(path)
+    except (discord.HTTPException, OSError) as error:
+        log.exception("Failed saving uploaded weapon image")
+        raise ValueError("บันทึกรูปไม่สำเร็จ ลองแนบใหม่อีกครั้งครับ") from error
+    return path.as_posix()
+
+
+def _local_image_payload(path_value: Optional[str]) -> tuple[Optional[discord.File], Optional[str]]:
+    if not path_value:
+        return None, None
+    try:
+        path = Path(path_value)
+        resolved = path.resolve()
+        base = WEAPON_IMAGE_DIR.resolve()
+        if path.is_file() and base in resolved.parents:
+            return discord.File(path, filename=path.name), f"attachment://{path.name}"
+    except OSError:
+        pass
+    return None, None
+
+
+def _is_admin(user_id: int) -> bool:
+    try:
+        return int(user_id) in {int(value) for value in data.get_all_admins()}
+    except Exception:
+        log.exception("Could not check weapon creator permissions")
+        return False
+
+
+async def _reply(interaction: discord.Interaction, **kwargs):
+    if interaction.response.is_done():
+        return await interaction.followup.send(**kwargs)
+    return await interaction.response.send_message(**kwargs)
+
+
+def _weapon_skills(item: dict) -> list[dict]:
+    skills = item.get("weapon_skills")
+    if isinstance(skills, list):
+        return [dict(skill) for skill in skills if isinstance(skill, dict)]
+    legacy = item.get("weapon_skill")
+    return [dict(legacy)] if isinstance(legacy, dict) else []
+
+
+def _weapon_skill_lines(skills: list[dict]) -> str:
+    if not skills:
+        return "ยังไม่มีสกิล · เพิ่มได้ด้วย `/weapon_skill_add`"
+    lines = []
+    for index, skill in enumerate(skills, 1):
+        lines.append(
+            f"**{index}. {skill.get('name', 'สกิลอาวุธ')}** — {skill.get('description', 'สกิลพิเศษ')}\n"
+            f"พลัง ×{float(skill.get('multiplier', 1.5)):g} · MP {int(skill.get('mp_cost', 0))} · คริเพิ่ม {int(skill.get('crit_chance_bonus', 0))}%"
+        )
+    return "\n".join(lines)[:1000]
+
+
+@dataclass
+class WeaponDraft:
+    name: str = ""
+    category: str = ""
+    atk_bonus: int = 10
+    price: int = 200
+    description: str = ""
+    image_url: Optional[str] = None
+    image_file: Optional[str] = None
+    skill_name: str = ""
+    skill_desc: str = ""
+    skill_multiplier: float = 1.5
+    skill_mp_cost: int = 10
+    skill_crit_bonus: int = 0
+
+
+def _draft_skill(draft: WeaponDraft) -> Optional[dict]:
+    if not draft.skill_name.strip():
+        return None
+    return {
+        "name": draft.skill_name.strip(),
+        "description": draft.skill_desc.strip() or f"สกิลพิเศษของ {draft.name}",
+        "multiplier": float(draft.skill_multiplier),
+        "mp_cost": int(draft.skill_mp_cost),
+        "crit_chance_bonus": int(draft.skill_crit_bonus),
+    }
+
+
+def _build_weapon_preview(draft: WeaponDraft, *, saved: bool = False):
+    title = "✅ สร้างอาวุธสำเร็จ" if saved else "🛠️ แผงสร้างอาวุธ"
+    embed = discord.Embed(
+        title=title,
+        description=(
+            f"## {discord.utils.escape_markdown(draft.name or 'ยังไม่ได้ตั้งชื่อ')}\n"
+            f"{discord.utils.escape_markdown(draft.description or 'เพิ่มคำอธิบายอาวุธได้จากปุ่มข้อมูล')}\n\n"
+            "กรอกข้อมูลทีละส่วน ตรวจสอบตัวอย่าง แล้วกด **บันทึกอาวุธ**"
+            if not saved else f"## {discord.utils.escape_markdown(draft.name)}\n{discord.utils.escape_markdown(draft.description or 'ไม่มีคำอธิบาย')}"
+        ),
+        color=discord.Color.from_rgb(103, 80, 164),
+    )
+    embed.set_author(name="คลังอาวุธ  ·  WEAPON WORKSHOP")
+    category = draft.category or "ยังไม่ได้เลือก"
+    favorite_classes = [
+        info.get("label", key)
+        for key, info in data.CLASSES.items()
+        if draft.category and draft.category in info.get("fav_weapons", [])
+    ]
+    embed.add_field(
+        name="⚔️ คุณสมบัติอาวุธ",
+        value=f"**หมวด:** {category}\n**โบนัส ATK:** +{int(draft.atk_bonus)}\n**คลาสถนัด:** {', '.join(favorite_classes) if favorite_classes else 'ทุกคลาส'}",
+        inline=True,
+    )
+    embed.add_field(
+        name="🪙 ราคาและสถานะ",
+        value=f"**ราคา:** {int(draft.price):,} Gold\n**สถานะ:** {'วางขายใน Blacksmith' if draft.price > 0 else 'ยังไม่วางขาย'}",
+        inline=True,
+    )
+    skill = _draft_skill(draft)
+    embed.add_field(
+        name="✨ สกิลเริ่มต้น",
+        value=(
+            f"**{skill['name']}** — {skill['description']}\n"
+            f"พลัง ×{skill['multiplier']:g} · MP {skill['mp_cost']} · คริเพิ่ม {skill['crit_chance_bonus']}%"
+            if skill else "ยังไม่มีสกิล · ตั้งสกิลแรกได้จากปุ่ม **เพิ่มสกิล**"
+        )[:1024],
+        inline=False,
+    )
+    embed.add_field(
+        name="🖼️ รูปภาพ",
+        value="แนบไฟล์แล้ว" if draft.image_file else ("ตั้งค่าลิงก์แล้ว" if draft.image_url else "ยังไม่ได้เพิ่มรูป"),
+        inline=False,
+    )
+    embed.set_footer(text="บันทึกแล้วเพิ่มสกิลอื่นได้ภายหลังด้วย /weapon_skill_add · แผงนี้เห็นเฉพาะผู้ดูแล")
+    file, attachment_url = _local_image_payload(draft.image_file)
+    shown_url = attachment_url or _valid_image_url(draft.image_url)
+    if shown_url:
+        embed.set_thumbnail(url=shown_url)
+    return embed, file
+
+
+class WeaponBasicModal(discord.ui.Modal, title="📋 ข้อมูลอาวุธ"):
+    def __init__(self, panel: "WeaponCreatorPanel"):
+        super().__init__()
+        self.panel = panel
+        draft = panel.draft
+        self.name_input = discord.ui.TextInput(label="ชื่ออาวุธ", default=draft.name or None, max_length=60)
+        self.atk_input = discord.ui.TextInput(label="โบนัส ATK (0 ขึ้นไป)", default=str(draft.atk_bonus), max_length=7)
+        self.price_input = discord.ui.TextInput(label="ราคา Gold (0 = ยังไม่วางขาย)", default=str(draft.price), max_length=10)
+        self.desc_input = discord.ui.TextInput(label="คำอธิบาย", default=draft.description or None, required=False, style=discord.TextStyle.paragraph, max_length=500)
+        for field in (self.name_input, self.atk_input, self.price_input, self.desc_input):
+            self.add_item(field)
+
+    async def on_submit(self, interaction: discord.Interaction):
+        name = self.name_input.value.strip()
+        try:
+            atk = int(self.atk_input.value.replace(",", "").strip())
+            price = int(self.price_input.value.replace(",", "").strip())
+            if not name:
+                raise ValueError("กรุณาใส่ชื่ออาวุธ")
+            if atk < 0 or price < 0:
+                raise ValueError("โบนัส ATK และราคาต้องไม่ติดลบ")
+            if atk > 100000 or price > 100000000:
+                raise ValueError("ค่า ATK หรือราคาสูงเกินขอบเขตที่กำหนด")
+        except ValueError as error:
+            message = str(error) if str(error) else "กรุณากรอก ATK และราคาเป็นจำนวนเต็ม"
+            await interaction.response.send_message(f"❌ {message}", ephemeral=True)
+            return
+        self.panel.draft.name = name
+        self.panel.draft.atk_bonus = atk
+        self.panel.draft.price = price
+        self.panel.draft.description = self.desc_input.value.strip()
+        await self.panel.refresh_from_modal(interaction, "อัปเดตข้อมูลอาวุธแล้ว")
+
+
+class WeaponSkillModal(discord.ui.Modal, title="✨ สกิลเริ่มต้นของอาวุธ"):
+    def __init__(self, panel: "WeaponCreatorPanel"):
+        super().__init__()
+        self.panel = panel
+        draft = panel.draft
+        self.name_input = discord.ui.TextInput(label="ชื่อสกิล", default=draft.skill_name or None, max_length=60)
+        self.desc_input = discord.ui.TextInput(label="ข้อความ/คำอธิบายสกิล", default=draft.skill_desc or None, required=False, max_length=300)
+        self.multiplier_input = discord.ui.TextInput(label="ตัวคูณพลัง (0.1 ถึง 10)", default=str(draft.skill_multiplier), max_length=5)
+        self.mp_input = discord.ui.TextInput(label="MP ที่ใช้ (0 ถึง 100)", default=str(draft.skill_mp_cost), max_length=3)
+        self.crit_input = discord.ui.TextInput(label="โอกาสคริเพิ่ม % (0 ถึง 100)", default=str(draft.skill_crit_bonus), max_length=3)
+        for field in (self.name_input, self.desc_input, self.multiplier_input, self.mp_input, self.crit_input):
+            self.add_item(field)
+
+    async def on_submit(self, interaction: discord.Interaction):
+        try:
+            multiplier = float(self.multiplier_input.value.strip())
+            mp = int(self.mp_input.value.strip())
+            crit = int(self.crit_input.value.strip())
+            if not self.name_input.value.strip():
+                raise ValueError("กรุณาใส่ชื่อสกิล")
+            if not 0.1 <= multiplier <= 10 or not 0 <= mp <= 100 or not 0 <= crit <= 100:
+                raise ValueError("ตัวคูณต้องอยู่ที่ 0.1–10, MP และโอกาสคริต้องอยู่ที่ 0–100")
+        except ValueError as error:
+            message = str(error) if str(error) else "กรุณากรอกตัวเลขของสกิลให้ถูกต้อง"
+            await interaction.response.send_message(f"❌ {message}", ephemeral=True)
+            return
+        draft = self.panel.draft
+        draft.skill_name = self.name_input.value.strip()
+        draft.skill_desc = self.desc_input.value.strip()
+        draft.skill_multiplier = multiplier
+        draft.skill_mp_cost = mp
+        draft.skill_crit_bonus = crit
+        await self.panel.refresh_from_modal(interaction, "บันทึกสกิลเริ่มต้นแล้ว")
+
+
+class WeaponImageModal(discord.ui.Modal, title="🖼️ ลิงก์รูปอาวุธ"):
+    def __init__(self, panel: "WeaponCreatorPanel"):
+        super().__init__()
+        self.panel = panel
+        self.url_input = discord.ui.TextInput(label="URL รูปภาพ (http:// หรือ https://)", default=panel.draft.image_url or None, required=False, max_length=1000)
+        self.add_item(self.url_input)
+
+    async def on_submit(self, interaction: discord.Interaction):
+        value = self.url_input.value.strip()
+        if value and not _valid_image_url(value):
+            await interaction.response.send_message("❌ ลิงก์รูปต้องเป็น URL เต็มที่ขึ้นต้นด้วย http:// หรือ https:// ครับ", ephemeral=True)
+            return
+        draft = self.panel.draft
+        old_file = draft.image_file
+        draft.image_url = value or None
+        if value:
+            draft.image_file = None
+            if old_file:
+                try:
+                    Path(old_file).unlink(missing_ok=True)
+                except OSError:
+                    log.exception("Could not remove replaced weapon image")
+        await self.panel.refresh_from_modal(interaction, "อัปเดตรูปอาวุธแล้ว")
+
+
+class WeaponCategorySelect(discord.ui.Select):
+    def __init__(self, panel: "WeaponCreatorPanel"):
+        options = [
+            discord.SelectOption(label=str(category)[:100], value=str(category), default=category == panel.draft.category)
+            for category in data.WEAPON_CATEGORIES
+        ][:25]
+        super().__init__(placeholder="เลือกหมวดอาวุธ", min_values=1, max_values=1, options=options, row=3)
+        self.panel = panel
+
+    async def callback(self, interaction: discord.Interaction):
+        self.panel.draft.category = self.values[0]
+        await self.panel.refresh_component(interaction, "เลือกหมวดอาวุธแล้ว")
+
+
+class WeaponCreatorPanel(discord.ui.View):
+    def __init__(self, owner_id: int, draft: WeaponDraft):
+        super().__init__(timeout=600)
+        self.owner_id = owner_id
+        self.draft = draft
+        self.message: Optional[discord.WebhookMessage] = None
+        self.saved = False
+        self.add_item(WeaponCategorySelect(self))
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        if interaction.user.id != self.owner_id:
+            await interaction.response.send_message("แผงนี้เป็นของผู้ดูแลที่เปิดใช้งานครับ", ephemeral=True)
+            return False
+        if not _is_admin(interaction.user.id):
+            await interaction.response.send_message("🔒 คำสั่งนี้ใช้ได้เฉพาะผู้ดูแลครับ", ephemeral=True)
+            return False
+        return True
+
+    async def on_timeout(self):
+        if not self.saved and self.draft.image_file:
+            try:
+                Path(self.draft.image_file).unlink(missing_ok=True)
+            except OSError:
+                log.exception("Could not remove unused weapon image after panel timeout")
+        if self.message:
+            for child in self.children:
+                child.disabled = True
+            try:
+                await self.message.edit(view=self)
+            except discord.HTTPException:
+                log.debug("Timed out weapon panel is no longer editable")
+
+    async def refresh_component(self, interaction: discord.Interaction, notice: str):
+        embed, file = _build_weapon_preview(self.draft)
+        await interaction.response.edit_message(embed=embed, view=self, attachments=[file] if file else [])
+
+    async def refresh_from_modal(self, interaction: discord.Interaction, notice: str):
+        embed, file = _build_weapon_preview(self.draft)
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        if self.message:
+            await self.message.edit(embed=embed, view=self, attachments=[file] if file else [])
+        await interaction.followup.send(f"✅ {notice}", ephemeral=True)
+
+    @discord.ui.button(label="ข้อมูลอาวุธ", emoji="📋", style=discord.ButtonStyle.primary, row=0)
+    async def basic(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await interaction.response.send_modal(WeaponBasicModal(self))
+
+    @discord.ui.button(label="เพิ่มสกิล", emoji="✨", style=discord.ButtonStyle.primary, row=1)
+    async def skill(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await interaction.response.send_modal(WeaponSkillModal(self))
+
+    @discord.ui.button(label="ตั้งรูปลิงก์", emoji="🖼️", style=discord.ButtonStyle.secondary, row=1)
+    async def image(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await interaction.response.send_modal(WeaponImageModal(self))
+
+    @discord.ui.button(label="บันทึกอาวุธ", emoji="✅", style=discord.ButtonStyle.success, row=2)
+    async def save(self, interaction: discord.Interaction, button: discord.ui.Button):
+        draft = self.draft
+        if not draft.name.strip() or draft.category not in data.WEAPON_CATEGORIES:
+            await interaction.response.send_message("กรอกชื่อและเลือกหมวดอาวุธก่อนบันทึกครับ", ephemeral=True)
+            return
+        data.sync_items_with_custom()
+        if any(str(key).casefold() == draft.name.casefold() for key in data.ITEMS):
+            await interaction.response.send_message("มีไอเทมชื่อนี้อยู่แล้ว กรุณาเปลี่ยนชื่อก่อนบันทึกครับ", ephemeral=True)
+            return
+        description = draft.description.strip() or f"อาวุธหมวด {draft.category}"
+        skill = _draft_skill(draft)
+        item = {
+            "name": draft.name,
+            "label": f"{draft.name} ({draft.category})",
+            "type": "weapon",
+            "category": "weapon",
+            "weapon_type": draft.category,
+            "price": int(draft.price),
+            "buy_price": int(draft.price),
+            "sell_price": 0,
+            "atk_bonus": int(draft.atk_bonus),
+            "desc": description,
+            "description": description,
+            "image_url": draft.image_url or "",
+            "image": draft.image_url,
+            "image_file": draft.image_file,
+            "weapon_skill": skill,
+            "weapon_skills": [skill] if skill else [],
+        }
+        try:
+            custom_items = data.load_custom_items()
+            if not isinstance(custom_items, dict):
+                custom_items = {}
+            custom_items[draft.name] = item
+            data.save_custom_items(custom_items)
+            data.ITEMS[draft.name] = item
+        except Exception:
+            log.exception("Failed saving weapon from creator panel")
+            await interaction.response.send_message("บันทึกอาวุธไม่สำเร็จ ลองอีกครั้งครับ", ephemeral=True)
+            return
+
+        self.saved = True
+        self.stop()
+        embed, file = _build_weapon_preview(draft, saved=True)
+        embed.add_field(name="✅ พร้อมใช้งาน", value=("บันทึกในคลังไอเทมสร้างเองแล้ว" + (" · วางขายใน Blacksmith แล้ว" if draft.price > 0 else " · ตั้งราคาเพื่อวางขายใน Blacksmith") + "\nเพิ่มสกิลอื่นได้ด้วย `/weapon_skill_add`"), inline=False)
+        embed.set_footer(text=f"รหัสไอเทม: {draft.name} · แผงนี้เห็นเฉพาะผู้ดูแล")
+        await interaction.response.edit_message(embed=embed, view=None, attachments=[file] if file else [])
+
+    @discord.ui.button(label="ยกเลิก", emoji="✖️", style=discord.ButtonStyle.danger, row=2)
+    async def cancel(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if self.draft.image_file:
+            try:
+                Path(self.draft.image_file).unlink(missing_ok=True)
+            except OSError:
+                log.exception("Could not remove canceled weapon image")
+        self.stop()
+        await interaction.response.edit_message(content="ยกเลิกการสร้างอาวุธแล้วครับ", embed=None, view=None, attachments=[])
+
+
+class WeaponCreatorCog(commands.Cog):
+    def __init__(self, bot: commands.Bot):
+        self.bot = bot
+
+    @app_commands.command(
+        name="create_weapon",
+        description="เปิดแผงสร้างอาวุธแบบมีตัวอย่างก่อนบันทึก",
+    )
+    @app_commands.guild_only()
+    @app_commands.describe(
+        image_file="แนบรูป PNG/JPG/WEBP/GIF ไม่เกิน 8 MB (ไม่บังคับ)",
+        image_url="ลิงก์รูป https://... (ไม่บังคับ)",
+    )
+    async def create_weapon(
+        self,
+        interaction: discord.Interaction,
+        image_file: Optional[discord.Attachment] = None,
+        image_url: Optional[app_commands.Range[str, 1, 1000]] = None,
+    ):
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        draft = WeaponDraft()
+        try:
+            allowed = await asyncio.wait_for(asyncio.to_thread(_is_admin, interaction.user.id), timeout=8)
+            if not allowed:
+                await interaction.edit_original_response(
+                    content="🔒 คำสั่งสร้างอาวุธใช้ได้เฉพาะผู้ดูแลที่ได้รับสิทธิ์ครับ",
+                    embed=None,
+                    view=None,
+                    attachments=[],
+                )
+                return
+
+            if image_file is not None:
+                draft.image_file = await asyncio.wait_for(_save_attachment(image_file), timeout=20)
+            elif image_url:
+                draft.image_url = _valid_image_url(image_url)
+                if not draft.image_url:
+                    await interaction.edit_original_response(
+                        content="❌ ลิงก์รูปต้องเป็น URL เต็มที่ขึ้นต้นด้วย http:// หรือ https:// ครับ",
+                        embed=None,
+                        view=None,
+                        attachments=[],
+                    )
+                    return
+
+            view = WeaponCreatorPanel(interaction.user.id, draft)
+            embed, file = _build_weapon_preview(draft)
+            view.message = await interaction.edit_original_response(
+                embed=embed,
+                view=view,
+                attachments=[file] if file else [],
+            )
+        except ValueError as error:
+            await interaction.edit_original_response(
+                content=f"❌ {error}", embed=None, view=None, attachments=[]
+            )
+        except asyncio.TimeoutError:
+            log.exception("Timed out while preparing weapon creator panel")
+            if draft.image_file:
+                try:
+                    Path(draft.image_file).unlink(missing_ok=True)
+                except OSError:
+                    log.exception("Could not remove unused weapon image after timeout")
+            await interaction.edit_original_response(
+                content="เปิดแผงสร้างอาวุธไม่สำเร็จ เพราะโหลดข้อมูลนานเกินไป ลองใหม่ครับ",
+                embed=None,
+                view=None,
+                attachments=[],
+            )
+        except Exception:
+            log.exception("Could not open weapon creator panel")
+            if draft.image_file:
+                try:
+                    Path(draft.image_file).unlink(missing_ok=True)
+                except OSError:
+                    log.exception("Could not remove unused weapon image")
+            await interaction.edit_original_response(
+                content="เปิดแผงสร้างอาวุธไม่สำเร็จ ระบบบันทึกข้อผิดพลาดไว้แล้วครับ",
+                embed=None,
+                view=None,
+                attachments=[],
+            )
+    @app_commands.command(name="weapon_skill_add", description="เพิ่มสกิลให้กับอาวุธที่สร้างไว้ (เพิ่มได้หลายสกิล)")
+    @app_commands.guild_only()
+    @app_commands.describe(
+        weapon_name="เลือกอาวุธจากรายการ",
+        skill_name="ชื่อสกิล",
+        description="อธิบายผลของสกิลให้ผู้เล่นเข้าใจ",
+        multiplier="ตัวคูณพลังโจมตีของสกิล",
+        mp_cost="จำนวน MP ที่ใช้",
+        crit_bonus="โอกาสติดคริเพิ่มเป็นเปอร์เซ็นต์",
+    )
+    async def weapon_skill_add(
+        self,
+        interaction: discord.Interaction,
+        weapon_name: app_commands.Range[str, 1, 100],
+        skill_name: app_commands.Range[str, 1, 60],
+        description: Optional[app_commands.Range[str, 1, 300]] = None,
+        multiplier: app_commands.Range[float, 0.1, 10.0] = 1.5,
+        mp_cost: app_commands.Range[int, 0, 100] = 10,
+        crit_bonus: app_commands.Range[int, 0, 100] = 0,
+    ):
+        if not _is_admin(interaction.user.id):
+            await interaction.response.send_message("🔒 คำสั่งนี้ใช้ได้เฉพาะผู้ดูแลที่ได้รับสิทธิ์ครับ", ephemeral=True)
+            return
+
+        data.sync_items_with_custom()
+        query = weapon_name.strip().casefold()
+        key = next(
+            (item_key for item_key, item in data.ITEMS.items()
+             if isinstance(item, dict)
+             and str(item.get("type") or item.get("category") or "").casefold() == "weapon"
+             and (str(item_key).casefold() == query or str(item.get("label", item_key)).casefold() == query)),
+            None,
+        )
+        if key is None:
+            await interaction.response.send_message("ไม่พบอาวุธนี้ครับ เลือกอาวุธที่สร้างไว้ก่อน", ephemeral=True)
+            return
+
+        item = dict(data.ITEMS[key])
+        skills = _weapon_skills(item)
+        if len(skills) >= 25:
+            await interaction.response.send_message("อาวุธหนึ่งชิ้นมีสกิลได้สูงสุด 25 รายการครับ", ephemeral=True)
+            return
+        clean_skill_name = skill_name.strip()
+        if not clean_skill_name:
+            await interaction.response.send_message("กรุณาใส่ชื่อสกิลครับ", ephemeral=True)
+            return
+        if any(str(skill.get("name", "")).casefold() == clean_skill_name.casefold() for skill in skills):
+            await interaction.response.send_message("อาวุธชิ้นนี้มีสกิลชื่อนี้แล้ว ลองตั้งชื่ออื่นครับ", ephemeral=True)
+            return
+
+        skill = {
+            "name": clean_skill_name,
+            "description": (description or "").strip() or f"สกิลพิเศษของ {clean_skill_name}",
+            "multiplier": float(multiplier),
+            "mp_cost": int(mp_cost),
+            "crit_chance_bonus": int(crit_bonus),
+        }
+        skills.append(skill)
+        item["weapon_skills"] = skills
+        # Keep the old single-skill field populated for older cogs and saved records.
+        item["weapon_skill"] = skills[0]
+
+        try:
+            custom_items = data.load_custom_items()
+            if not isinstance(custom_items, dict):
+                custom_items = {}
+            custom_items[key] = item
+            data.save_custom_items(custom_items)
+            data.ITEMS[key] = item
+        except Exception:
+            log.exception("Could not save skill for weapon %s", key)
+            await interaction.response.send_message("บันทึกสกิลไม่สำเร็จ ลองอีกครั้งครับ", ephemeral=True)
+            return
+
+        embed = discord.Embed(
+            title="✨ เพิ่มสกิลให้อาวุธแล้ว",
+            description=f"**{item.get('label', key)}**\nสกิลใหม่: **{clean_skill_name}**\n{skill['description']}",
+            color=discord.Color.from_rgb(103, 80, 164),
+        )
+        embed.add_field(
+            name="ผลของสกิล",
+            value=f"พลัง ×{skill['multiplier']:g} · ใช้ MP {skill['mp_cost']} · โอกาสคริเพิ่ม {skill['crit_chance_bonus']}%",
+            inline=False,
+        )
+        embed.add_field(name=f"สกิลบนอาวุธ · {len(skills)}/25", value=_weapon_skill_lines(skills), inline=False)
+        embed.set_footer(text="ผู้เล่นจะเลือกสกิลอาวุธจากเมนูในฉากต่อสู้")
+        await interaction.response.send_message(embed=embed, ephemeral=True)
+
+    @weapon_skill_add.autocomplete("weapon_name")
+    async def weapon_skill_add_autocomplete(
+        self, interaction: discord.Interaction, current: str
+    ) -> list[app_commands.Choice[str]]:
+        if not _is_admin(interaction.user.id):
+            return []
+        data.sync_items_with_custom()
+        needle = current.strip().casefold()
+        choices = []
+        for key, item in data.ITEMS.items():
+            if not isinstance(item, dict) or str(item.get("type") or item.get("category") or "").casefold() != "weapon":
+                continue
+            label = str(item.get("label", key))
+            if needle and needle not in str(key).casefold() and needle not in label.casefold():
+                continue
+            choices.append(app_commands.Choice(name=label[:100], value=str(key)[:100]))
+        return choices[:25]
+
+
+async def setup(bot: commands.Bot):
+    await bot.add_cog(WeaponCreatorCog(bot))
+
+
+
+
